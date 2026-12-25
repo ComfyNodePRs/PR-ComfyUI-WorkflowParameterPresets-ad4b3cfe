@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+node_modules/
+.env
+.env.*
+*.key
+*.pem
+*.log
+test-results/
+playwright-report/
+repo-publisher/
+publish_repo.py

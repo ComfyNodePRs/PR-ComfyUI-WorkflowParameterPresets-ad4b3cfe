@@ -1,0 +1,15 @@
+[project]
+name = "comfyui-workflow-parameter-presets"
+description = "Save named presets of selected node parameters and execution modes inside ComfyUI workflows."
+version = "0.1.0"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/SparknightLLC/ComfyUI-WorkflowParameterPresets"
+
+[tool.comfy]
+PublisherId = "sparknight"
+DisplayName = "Workflow Parameter Presets"
+requires-comfyui = ">=0.4.0"

@@ -1,0 +1,35 @@
+{
+	"name": "ComfyUI Workflow Parameter Presets",
+	"mode": "direct",
+	"source": ".",
+	"repository": "SparknightLLC/ComfyUI-WorkflowParameterPresets",
+	"visibility": "PUBLIC",
+	"branch": "main",
+	"pre_verify": [
+		"npm",
+		"test"
+	],
+	"post_verify": [
+		"node",
+		"--check",
+		"web/index.js"
+	],
+	"default_commit_message": "Update ComfyUI Workflow Parameter Presets",
+	"forbid_publish": [
+		"__pycache__/**",
+		"**/__pycache__/**",
+		"*.pyc",
+		"**/*.pyc",
+		"node_modules/**",
+		"**/node_modules/**",
+		"repo-publisher/**",
+		"publish_repo.py",
+		".env",
+		".env.*",
+		"*.key",
+		"*.pem",
+		"*.log",
+		"test-results/**",
+		"playwright-report/**"
+	]
+}
