@@ -2,6 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+	add_batch_rule,
+	add_batch_rule_matches_to_preset,
+	add_graph_to_preset,
 	apply_preset,
 	capture_preset,
 	create_preset,
@@ -10,6 +13,8 @@ import {
 	get_targetable_controls,
 	get_targetable_widgets,
 	normalize_preset_state,
+	preview_batch_rule,
+	remove_batch_rule,
 	remove_targets_from_node,
 	add_targets_to_preset,
 	repair_target,
@@ -125,6 +130,141 @@ test("captures root and subgraph widgets and applies their stored values", () =>
 	assert.equal(result.applied, 2);
 	assert.equal(result.missing.length, 0);
 	assert.deepEqual(applied, [20, "INPAINT"]);
+});
+
+test("capturing a graph includes every supported control except excluded node types", () =>
+{
+	const { root, root_node, subgraph_node } = create_fixture();
+	add_node(root, {
+		id: 15,
+		title: "Workflow Presets",
+		type: "VirtualWorkflowPresets",
+		mode: 0,
+		widgets: [],
+	});
+	const state = create_preset_state();
+	const preset = create_preset(state, "Whole workflow");
+
+	const result = add_graph_to_preset(state, preset.id, root, ["VirtualWorkflowPresets"]);
+
+	assert.equal(result.added, 4);
+	assert.equal(preset.targets.length, 4);
+	assert.deepEqual(
+		preset.targets.map((target) => target.node_id),
+		[root_node.id, root_node.id, subgraph_node.id, subgraph_node.id],
+	);
+	assert.equal(preset.targets.filter((target) => target.kind === "node_mode").length, 2);
+	assert.equal(preset.targets.some((target) => target.node_label === "Workflow Presets"), false);
+});
+
+test("batch rules support wildcard, regex, and optional input name matching", () =>
+{
+	const { root, root_node, subgraph_node } = create_fixture();
+	const inference = add_node(root, {
+		id: 30,
+		title: "Inference Settings",
+		type: "InferenceLayer",
+		widgets: [
+			{ name: "width", type: "number", value: 1024 },
+			{ name: "height", type: "number", value: 1024 },
+		],
+	});
+
+	const wildcard = preview_batch_rule(
+		root,
+		{ mode: "wildcard", pattern: "Post*" },
+		["VirtualWorkflowPresets"],
+	);
+	assert.equal(wildcard.ok, true);
+	assert.deepEqual(wildcard.nodes.map((node) => node.id), [subgraph_node.id]);
+	assert.equal(wildcard.controls, 2);
+
+	const regex = preview_batch_rule(root, {
+		mode: "regex",
+		pattern: "^(sampler|postprocess task)$",
+	});
+	assert.equal(regex.ok, true);
+	assert.deepEqual(regex.nodes.map((node) => node.id), [root_node.id, subgraph_node.id]);
+	assert.equal(regex.controls, 4);
+
+	const all_inputs = preview_batch_rule(root, {
+		input_pattern: "",
+		mode: "wildcard",
+		pattern: "Inference*",
+	});
+	assert.deepEqual(all_inputs.nodes.map((node) => node.id), [inference.id]);
+	assert.equal(all_inputs.controls, 3);
+
+	const width_only = preview_batch_rule(root, {
+		input_pattern: "width",
+		mode: "wildcard",
+		pattern: "Inference*",
+	});
+	assert.deepEqual(width_only.nodes.map((node) => node.id), [inference.id]);
+	assert.equal(width_only.controls, 1);
+	assert.equal(width_only.matches[0].entries[0].name, "width");
+
+	const invalid = preview_batch_rule(root, { mode: "regex", pattern: "[" });
+	assert.equal(invalid.ok, false);
+	assert.equal(invalid.nodes.length, 0);
+});
+
+test("saved batch rules normalize, duplicate, and add matches explicitly", () =>
+{
+	const { root, subgraph_node } = create_fixture();
+	const state = normalize_preset_state({
+		version: 2,
+		presets: [{
+			id: "portrait",
+			name: "Portrait",
+			targets: [],
+			rules: [
+				{ id: "rule-a", input_pattern: "choice", mode: "wildcard", pattern: "Post*" },
+				{ id: "rule-a", mode: "regex", pattern: "duplicate" },
+				{ id: "broken", mode: "regex", pattern: " " },
+			],
+		}],
+	});
+	const preset = state.presets[0];
+	assert.deepEqual(preset.rules, [{
+		id: "rule-a",
+		input_pattern: "choice",
+		mode: "wildcard",
+		pattern: "Post*",
+	}]);
+
+	const result = add_batch_rule_matches_to_preset(
+		state,
+		preset.id,
+		"rule-a",
+		root,
+		["VirtualWorkflowPresets"],
+	);
+	assert.equal(result.ok, true);
+	assert.equal(result.nodes, 1);
+	assert.equal(result.controls, 1);
+	assert.equal(result.added, 1);
+	assert.equal(preset.targets.every((target) => String(target.node_id) === String(subgraph_node.id)), true);
+	subgraph_node.widgets[0].value = "INPAINT";
+	const recaptured = add_batch_rule_matches_to_preset(
+		state,
+		preset.id,
+		"rule-a",
+		root,
+		["VirtualWorkflowPresets"],
+	);
+	assert.equal(recaptured.added, 0);
+	assert.equal(recaptured.recaptured, 1);
+	assert.equal(preset.targets.length, 1);
+	assert.equal(preset.targets.find((target) => target.kind === "widget").value, "INPAINT");
+
+	const duplicate = duplicate_preset(state, preset.id);
+	assert.equal(duplicate.rules.length, 1);
+	assert.notEqual(duplicate.rules[0].id, preset.rules[0].id);
+	assert.equal(remove_batch_rule(state, preset.id, "rule-a"), true);
+	assert.equal(preset.rules.length, 0);
+	assert.equal(preset.targets.length, 1);
+	assert.ok(add_batch_rule(state, preset.id, "Post*", "wildcard", "choice"));
 });
 
 test("reports missing references instead of applying them elsewhere", () =>

@@ -2,6 +2,9 @@ import { app } from "/scripts/app.js";
 
 import {
 	PRESET_STATE_KEY,
+	add_batch_rule,
+	add_batch_rule_matches_to_preset,
+	add_graph_to_preset,
 	apply_preset,
 	capture_preset,
 	collect_graphs,
@@ -11,12 +14,15 @@ import {
 	delete_target,
 	duplicate_preset,
 	format_target_value,
+	get_graph_id,
 	get_root_graph,
 	get_selected_preset,
 	get_node_mode_entry,
 	get_targetable_controls,
 	get_targetable_widgets,
 	normalize_preset_state,
+	preview_batch_rule,
+	remove_batch_rule,
 	remove_targets_from_node,
 	rename_preset,
 	repair_target,
@@ -337,9 +343,12 @@ function update_manager_preset(manager, preset_id)
 	notify(`Updated ${result.captured} value${result.captured === 1 ? "" : "s"}.`, "success");
 }
 
-function create_dialog({ title, subtitle = "" })
+function create_dialog({ title, subtitle = "", compact = false })
 {
-	const dialog = create_element("dialog", "vwp-dialog vwp-dialog-large");
+	const dialog = create_element(
+		"dialog",
+		compact ? "vwp-dialog vwp-dialog-compact" : "vwp-dialog vwp-dialog-large",
+	);
 	const form = create_element("form", "vwp-dialog-form");
 	const header = create_element("header", "vwp-dialog-header");
 	const header_text = create_element("div", "vwp-dialog-header-text");
@@ -486,6 +495,11 @@ function get_control_entry_key(entry)
 		: `${entry.name}:${entry.type}:${entry.index}`;
 }
 
+function get_editor_entry_key(node, entry, root_graph)
+{
+	return `${get_graph_id(node, root_graph) ?? "root"}:${String(node.id)}:${get_control_entry_key(entry)}`;
+}
+
 function get_destination_key(manager, preset)
 {
 	return `${get_manager_key(manager)}::${preset.id}`;
@@ -508,7 +522,23 @@ function get_selected_destinations(root_graph, destination_keys)
 	return destinations;
 }
 
-function commit_bulk_selection(primary_manager, destinations, node, checked_entries, unchecked_entries, root_graph)
+function group_control_items_by_node(items)
+{
+	const grouped = new Map();
+	for (const item of items)
+	{
+		let entries = grouped.get(item.node);
+		if (!entries)
+		{
+			entries = [];
+			grouped.set(item.node, entries);
+		}
+		entries.push(item.entry);
+	}
+	return grouped;
+}
+
+function commit_bulk_selection(primary_manager, destinations, checked_items, unchecked_items, root_graph)
 {
 	const by_manager = new Map();
 	for (const destination of destinations)
@@ -522,6 +552,8 @@ function commit_bulk_selection(primary_manager, destinations, node, checked_entr
 		preset_ids.add(destination.preset.id);
 	}
 
+	const checked_by_node = group_control_items_by_node(checked_items);
+	const unchecked_by_node = group_control_items_by_node(unchecked_items);
 	let added = 0;
 	let recaptured = 0;
 	let removed = 0;
@@ -532,10 +564,16 @@ function commit_bulk_selection(primary_manager, destinations, node, checked_entr
 			const state = get_manager_state(manager);
 			for (const preset_id of preset_ids)
 			{
-				removed += remove_targets_from_node(state, preset_id, node, unchecked_entries, root_graph);
-				const saved = save_targets_to_preset(state, preset_id, node, checked_entries, root_graph);
-				added += saved.added;
-				recaptured += saved.recaptured;
+				for (const [node, unchecked_entries] of unchecked_by_node)
+				{
+					removed += remove_targets_from_node(state, preset_id, node, unchecked_entries, root_graph);
+				}
+				for (const [node, checked_entries] of checked_by_node)
+				{
+					const saved = save_targets_to_preset(state, preset_id, node, checked_entries, root_graph);
+					added += saved.added;
+					recaptured += saved.recaptured;
+				}
 			}
 			manager.properties[PRESET_STATE_KEY] = state;
 		}
@@ -543,45 +581,156 @@ function commit_bulk_selection(primary_manager, destinations, node, checked_entr
 	return { added, recaptured, removed };
 }
 
-async function prompt_preset_name(title)
+function open_new_preset_dialog(manager)
 {
-	const name = await app.extensionManager.dialog.prompt({
-		title,
-		message: "Enter a preset name.",
-		defaultValue: "",
+	const root_graph = get_root_graph(manager.graph);
+	const view = create_dialog({
+		title: "New preset",
+		subtitle: "Create a named snapshot for this workflow.",
+		compact: true,
 	});
-	return typeof name === "string" && name.trim() ? name.trim() : null;
+	const name_field = create_element("label", "vwp-new-preset-field");
+	name_field.appendChild(create_element("span", "vwp-new-preset-label", "Preset name"));
+	const name_input = document.createElement("input");
+	name_input.type = "text";
+	name_input.className = "vwp-input";
+	name_input.autocomplete = "off";
+	name_field.appendChild(name_input);
+
+	const capture_row = create_element("div", "vwp-new-preset-capture");
+	const capture_copy = create_element("div", "vwp-new-preset-copy");
+	capture_copy.appendChild(create_element("strong", "", "Capture entire workflow"));
+	capture_copy.appendChild(create_element(
+		"span",
+		"",
+		"Include every supported input and bypass state across the workflow and its subgraphs.",
+	));
+	let capture_entire_workflow = false;
+	const capture_control = create_boolean_switch({
+		checked: false,
+		label: "Capture entire workflow",
+		on_change: (checked) =>
+		{
+			capture_entire_workflow = checked;
+		},
+	});
+	capture_row.append(capture_copy, capture_control.element);
+	view.body.append(name_field, capture_row);
+
+	const create = () =>
+	{
+		const name = name_input.value.trim();
+		if (!name)
+		{
+			view.set_error("Enter a preset name.");
+			name_input.focus();
+			return;
+		}
+
+		let created = null;
+		let captured = { added: 0, recaptured: 0 };
+		commit_manager_state(manager, (next_state) =>
+		{
+			created = create_preset(next_state, name);
+			if (capture_entire_workflow)
+			{
+				captured = add_graph_to_preset(next_state, created.id, root_graph, [NODE_TYPE]);
+			}
+		});
+		if (!created)
+		{
+			view.set_error("Could not create the preset.");
+			return;
+		}
+		view.close();
+		remember_manager(manager);
+		notify(
+			capture_entire_workflow
+				? `Created "${created.name}" with ${captured.added} input${captured.added === 1 ? "" : "s"} from the entire workflow.`
+				: `Created "${created.name}". Right-click a node and choose Workflow Presets to add inputs.`,
+			"success",
+		);
+	};
+
+	name_input.addEventListener("keydown", (event) =>
+	{
+		if (event.key === "Enter")
+		{
+			event.preventDefault();
+			create();
+		}
+	});
+	view.footer.append(
+		create_button("Cancel", view.close, "vwp-button"),
+		create_button("Create", create, "vwp-button vwp-button-primary"),
+	);
+	name_input.focus();
 }
 
-function open_preset_editor({ node, initial_entry = null, manager = null, preset_id = null })
+function open_preset_editor({ node = null, nodes = null, initial_entry = null, manager = null, preset_id = null })
 {
-	const root_graph = get_root_graph(node.graph);
+	const requested_nodes = Array.isArray(nodes) && nodes.length > 0 ? nodes : node ? [node] : [];
+	const editor_nodes = [];
+	for (const candidate of requested_nodes)
+	{
+		if (candidate && !editor_nodes.includes(candidate))
+		{
+			editor_nodes.push(candidate);
+		}
+	}
+	if (editor_nodes.length === 0)
+	{
+		return;
+	}
+	const root_graph = get_root_graph(editor_nodes[0].graph);
+	if (!root_graph)
+	{
+		return;
+	}
 	const managers = get_manager_nodes(root_graph);
 	const active_manager = manager ?? get_context_manager(root_graph);
 	const manager_state = active_manager ? get_manager_state(active_manager) : null;
 	const current_preset = preset_id
 		? manager_state?.presets.find((preset) => preset.id === preset_id) ?? null
 		: get_selected_preset(manager_state);
-	const entries = get_targetable_controls(node);
+	const control_groups = editor_nodes
+		.map((editor_node) =>
+		{
+			const label = get_node_display_name(editor_node);
+			return {
+				node: editor_node,
+				label,
+				items: get_targetable_controls(editor_node).map((entry) =>
+				{
+					const key = get_editor_entry_key(editor_node, entry, root_graph);
+					return { node: editor_node, entry, key };
+				}),
+			};
+		})
+		.sort((left, right) => left.label.localeCompare(right.label, undefined, { sensitivity: "base" }));
+	const entries = control_groups.flatMap((group) => group.items);
 	const destination_keys = new Set();
 	if (active_manager && current_preset)
 	{
 		destination_keys.add(get_destination_key(active_manager, current_preset));
 	}
 	const widget_choices = new Map();
-	for (const entry of entries)
+	for (const { node: entry_node, entry, key } of entries)
 	{
 		widget_choices.set(
-			get_control_entry_key(entry),
+			key,
 			Boolean(current_preset) && (
-				widget_entries_match(entry, initial_entry)
-				|| current_preset.targets.some((target) => same_target_control(target, node, entry, root_graph))
+				(initial_entry && entry_node === node && widget_entries_match(entry, initial_entry))
+				|| current_preset.targets.some((target) => same_target_control(target, entry_node, entry, root_graph))
 			),
 		);
 	}
 
+	const dialog_title = editor_nodes.length === 1
+		? `Widgets in ${get_node_display_name(editor_nodes[0])}`
+		: `Widgets in ${editor_nodes.length} selected nodes`;
 	const view = create_dialog({
-		title: `Widgets in ${get_node_display_name(node)}`,
+		title: dialog_title,
 		subtitle: "Choose which widgets to include, then use Presets to choose where the change is applied.",
 	});
 	view.body.classList.add("vwp-editor-body");
@@ -609,15 +758,16 @@ function open_preset_editor({ node, initial_entry = null, manager = null, preset
 
 	const render_widgets = () =>
 	{
-		const list = create_element("div", "vwp-check-list");
 		tab_switches = [];
-		for (const entry of entries)
+		const create_row = ({ node: entry_node, entry, key }) =>
 		{
-			const key = get_control_entry_key(entry);
 			const row = create_element("div", "vwp-check-row");
+			const control_label = control_groups.length > 1
+				? `${get_node_display_name(entry_node)}: ${entry.label}`
+				: entry.label;
 			const control = create_boolean_switch({
 				checked: widget_choices.get(key),
-				label: entry.label,
+				label: control_label,
 				on_change: (checked) => widget_choices.set(key, checked),
 			});
 			const text = create_element("div", "vwp-check-text");
@@ -627,10 +777,43 @@ function open_preset_editor({ node, initial_entry = null, manager = null, preset
 				: format_target_value(entry.widget.value);
 			text.appendChild(create_element("code", "vwp-target-value", current_value));
 			row.append(control.element, text);
-			list.appendChild(row);
 			tab_switches.push(control);
+			return row;
+		};
+		if (control_groups.length === 1)
+		{
+			const list = create_element("div", "vwp-check-list");
+			for (const item of control_groups[0].items)
+			{
+				list.appendChild(create_row(item));
+			}
+			view.body.replaceChildren(list);
+			return;
 		}
-		view.body.replaceChildren(list);
+
+		const group_container = create_element("div", "vwp-editor-groups");
+		for (const group of control_groups)
+		{
+			const section = create_element("section", "vwp-target-group");
+			section.setAttribute("aria-label", group.label);
+			const header = create_element("header", "vwp-target-group-header");
+			const heading = create_element("div", "vwp-target-group-heading");
+			heading.appendChild(create_element("strong", "vwp-target-group-name", group.label));
+			heading.appendChild(create_element(
+				"span",
+				"vwp-target-group-count",
+				`${group.items.length} input${group.items.length === 1 ? "" : "s"}`,
+			));
+			header.appendChild(heading);
+			const list = create_element("div", "vwp-check-list");
+			for (const item of group.items)
+			{
+				list.appendChild(create_row(item));
+			}
+			section.append(header, list);
+			group_container.appendChild(section);
+		}
+		view.body.replaceChildren(group_container);
 	};
 
 	const render_presets = () =>
@@ -741,14 +924,13 @@ function open_preset_editor({ node, initial_entry = null, manager = null, preset
 				view.set_error("Choose at least one preset.");
 				return;
 			}
-			const checked_entries = entries.filter((entry) => widget_choices.get(get_control_entry_key(entry)));
-			const unchecked_entries = entries.filter((entry) => !widget_choices.get(get_control_entry_key(entry)));
+			const checked_items = entries.filter((item) => widget_choices.get(item.key));
+			const unchecked_items = entries.filter((item) => !widget_choices.get(item.key));
 			const changes = commit_bulk_selection(
 				destinations[0].manager,
 				destinations,
-				node,
-				checked_entries,
-				unchecked_entries,
+				checked_items,
+				unchecked_items,
 				root_graph,
 			);
 			view.close();
@@ -950,6 +1132,16 @@ function create_picker_icon()
 		"M12 6V2",
 		"M12 22v-4",
 		"M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z",
+	]);
+}
+
+function create_refresh_icon()
+{
+	return create_svg_icon([
+		"M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8",
+		"M21 3v5h-5",
+		"M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16",
+		"M8 16H3v5",
 	]);
 }
 
@@ -1440,7 +1632,11 @@ function open_preset_edit_dialog(manager, preset_id)
 					{
 						set_target_value(next_state, preset_id, target.id, next_value);
 					});
-					window.setTimeout(render_targets, 0);
+					// Rebuilding bool rows replaces the switch before its transition runs.
+					if (typeof next_value !== "boolean")
+					{
+						window.setTimeout(render_targets, 0);
+					}
 				});
 				row.append(main, editor);
 				section.appendChild(row);
@@ -1448,8 +1644,281 @@ function open_preset_edit_dialog(manager, preset_id)
 			target_list.appendChild(section);
 		}
 	};
-	view.body.appendChild(target_list);
+	const rules_section = create_element("details", "vwp-title-rules");
+	rules_section.open = (preset.rules?.length ?? 0) > 0;
+	const rules_summary = create_element("summary", "vwp-title-rules-summary");
+	rules_summary.appendChild(create_element("strong", "vwp-title-rules-summary-label", "Batch Rules"));
+	const rules_summary_count = create_element("span", "vwp-title-rules-summary-count", "");
+	rules_summary.appendChild(rules_summary_count);
+	const rules_body = create_element("div", "vwp-title-rules-body");
+	rules_body.appendChild(create_element(
+		"p",
+		"vwp-title-rules-help",
+		"Match nodes by title and optionally by input name. Wildcards use * and ?; regex is case-insensitive. Removing a rule keeps its existing inputs.",
+	));
+	const rules_list = create_element("div", "vwp-title-rules-list");
+	const add_rule_row = create_element("div", "vwp-title-rule-add");
+	const rule_input = document.createElement("input");
+	rule_input.type = "text";
+	rule_input.className = "vwp-input vwp-title-rule-input";
+	rule_input.placeholder = "Node title, e.g. Inference*";
+	rule_input.autocomplete = "off";
+	rule_input.setAttribute("aria-label", "Node title pattern");
+	const input_filter_input = document.createElement("input");
+	input_filter_input.type = "text";
+	input_filter_input.className = "vwp-input vwp-title-rule-input";
+	input_filter_input.placeholder = "Input name (optional), e.g. width";
+	input_filter_input.autocomplete = "off";
+	input_filter_input.setAttribute("aria-label", "Input name filter");
+	const rule_mode = document.createElement("select");
+	rule_mode.className = "vwp-input vwp-title-rule-mode";
+	rule_mode.setAttribute("aria-label", "Batch rule pattern mode");
+	for (const [value, label] of [["wildcard", "Wildcard"], ["regex", "Regex"]])
+	{
+		const option = document.createElement("option");
+		option.value = value;
+		option.textContent = label;
+		rule_mode.appendChild(option);
+	}
+	const add_matches_button = create_button("Add matches", () =>
+	{
+		const preview = update_add_rule_preview();
+		if (!preview?.ok || preview.nodes.length === 0)
+		{
+			view.set_error(preview?.error || "No nodes match this rule.");
+			return;
+		}
+
+		let result = null;
+		commit_manager_state(manager, (next_state) =>
+		{
+			const rule = add_batch_rule(
+				next_state,
+				preset_id,
+				rule_input.value,
+				rule_mode.value,
+				input_filter_input.value,
+			);
+			if (rule)
+			{
+				result = add_batch_rule_matches_to_preset(
+					next_state,
+					preset_id,
+					rule.id,
+					root_graph,
+					[NODE_TYPE],
+				);
+			}
+		});
+		if (!result?.ok)
+		{
+			view.set_error(result?.error || "Could not apply this rule.");
+			return;
+		}
+		view.set_error("");
+		rule_input.value = "";
+		input_filter_input.value = "";
+		update_add_rule_preview();
+		render_rules();
+		render_targets();
+	}, "vwp-button vwp-button-primary");
+	const add_rule_preview = create_element("div", "vwp-title-rule-preview vwp-title-rule-result");
+	add_rule_row.append(rule_input, input_filter_input, rule_mode, add_matches_button);
+	rules_body.append(add_rule_row, add_rule_preview, rules_list);
+	rules_section.append(rules_summary, rules_body);
+
+	const render_rule_result = (element, preview, filtered_by_input) =>
+	{
+		element.replaceChildren();
+		element.title = "";
+		element.classList.toggle("is-error", !preview.ok);
+		if (!preview.ok)
+		{
+			element.textContent = preview.error;
+			return;
+		}
+		if (preview.matches.length === 0)
+		{
+			element.textContent = "No matching nodes or inputs.";
+			return;
+		}
+		const count = create_element(
+			"span",
+			"vwp-title-rule-count",
+			`${preview.nodes.length} node${preview.nodes.length === 1 ? "" : "s"} · ${preview.controls} input${preview.controls === 1 ? "" : "s"}`,
+		);
+		const chips = create_element("span", "vwp-title-rule-result-chips");
+		const labels = [];
+		for (const match of preview.matches)
+		{
+			const node_label = get_node_display_name(match.node);
+			if (filtered_by_input)
+			{
+				for (const entry of match.entries)
+				{
+					labels.push(`${node_label} / ${entry.name}`);
+				}
+			}
+			else
+			{
+				labels.push(node_label);
+			}
+		}
+		for (const label of labels.slice(0, 6))
+		{
+			chips.appendChild(create_element("code", "vwp-title-rule-result-chip", label));
+		}
+		if (labels.length > 6)
+		{
+			chips.appendChild(create_element("span", "vwp-title-rule-result-more", `+${labels.length - 6} more`));
+		}
+		element.title = labels.join(", ");
+		element.append(count, chips);
+	};
+
+	const update_add_rule_preview = () =>
+	{
+		const pattern = rule_input.value.trim();
+		if (!pattern)
+		{
+			add_rule_preview.replaceChildren();
+			add_rule_preview.title = "";
+			add_rule_preview.classList.remove("is-error");
+			add_matches_button.disabled = true;
+			return null;
+		}
+		const preview = preview_batch_rule(
+			root_graph,
+			{
+				input_pattern: input_filter_input.value,
+				mode: rule_mode.value,
+				pattern,
+			},
+			[NODE_TYPE],
+		);
+		render_rule_result(add_rule_preview, preview, Boolean(input_filter_input.value.trim()));
+		add_matches_button.disabled = !preview.ok || preview.matches.length === 0;
+		return preview;
+	};
+
+	const render_rules = () =>
+	{
+		const state = get_manager_state(manager);
+		preset = state.presets.find((candidate) => candidate.id === preset_id);
+		const rules = preset?.rules ?? [];
+		rules_summary_count.textContent = `${rules.length} rule${rules.length === 1 ? "" : "s"}`;
+		rules_list.replaceChildren();
+		if (rules.length === 0)
+		{
+			rules_list.appendChild(create_element(
+				"p",
+				"vwp-title-rules-empty",
+				"No saved rules yet. Add a rule below to batch-add matching inputs.",
+			));
+			return;
+		}
+
+		for (const rule of rules)
+		{
+			const preview = preview_batch_rule(root_graph, rule, [NODE_TYPE]);
+			const row = create_element("div", "vwp-title-rule-row");
+			const main = create_element("div", "vwp-title-rule-main");
+			const heading = create_element("div", "vwp-title-rule-heading");
+			heading.appendChild(create_element("code", "vwp-title-rule-pattern", rule.pattern));
+			if (rule.input_pattern)
+			{
+				heading.appendChild(create_element("span", "vwp-title-rule-arrow", "→"));
+				heading.appendChild(create_element("code", "vwp-title-rule-pattern", rule.input_pattern));
+			}
+			heading.appendChild(create_element(
+				"span",
+				"vwp-title-rule-mode-label",
+				rule.mode === "regex" ? "Regex" : "Wildcard",
+			));
+			const preview_element = create_element("div", "vwp-title-rule-match vwp-title-rule-result");
+			render_rule_result(preview_element, preview, Boolean(rule.input_pattern));
+			main.append(heading, preview_element);
+
+			const actions = create_element("div", "vwp-target-actions");
+			const refresh_button = create_button("", () =>
+			{
+				let result = null;
+				commit_manager_state(manager, (next_state) =>
+				{
+					result = add_batch_rule_matches_to_preset(
+						next_state,
+						preset_id,
+						rule.id,
+						root_graph,
+						[NODE_TYPE],
+					);
+				});
+				if (!result?.ok)
+				{
+					view.set_error(result?.error || "Could not apply this rule.");
+					return;
+				}
+				view.set_error("");
+				render_rules();
+				render_targets();
+			}, "vwp-icon-button");
+			refresh_button.disabled = !preview.ok || preview.matches.length === 0;
+			refresh_button.title = "Add or recapture matching inputs";
+			refresh_button.setAttribute("aria-label", refresh_button.title);
+			refresh_button.appendChild(create_refresh_icon());
+			const remove_button = create_button("", () =>
+			{
+				commit_manager_state(manager, (next_state) =>
+				{
+					remove_batch_rule(next_state, preset_id, rule.id);
+				});
+				render_rules();
+			}, "vwp-icon-button");
+			remove_button.title = "Remove rule; matched inputs remain in the preset";
+			remove_button.setAttribute("aria-label", "Remove batch rule");
+			remove_button.appendChild(create_trash_icon());
+			actions.append(refresh_button, remove_button);
+			row.append(main, actions);
+			rules_list.appendChild(row);
+		}
+	};
+
+	rule_input.addEventListener("input", () =>
+	{
+		view.set_error("");
+		update_add_rule_preview();
+	});
+	input_filter_input.addEventListener("input", () =>
+	{
+		view.set_error("");
+		update_add_rule_preview();
+	});
+	rule_mode.addEventListener("change", () =>
+	{
+		view.set_error("");
+		update_add_rule_preview();
+	});
+	rule_input.addEventListener("keydown", (event) =>
+	{
+		if (event.key === "Enter")
+		{
+			event.preventDefault();
+			add_matches_button.click();
+		}
+	});
+	input_filter_input.addEventListener("keydown", (event) =>
+	{
+		if (event.key === "Enter")
+		{
+			event.preventDefault();
+			add_matches_button.click();
+		}
+	});
+
+	view.body.append(rules_section, target_list);
+	render_rules();
 	render_targets();
+	update_add_rule_preview();
 
 	view.footer.append(
 		create_button("Delete preset", async () =>
@@ -1760,26 +2229,9 @@ function render_manager_node(node)
 		"vwp-button vwp-button-primary",
 	);
 	action_row.append(
-		create_button("New", async () =>
+		create_button("New", () =>
 		{
-			const name = await prompt_preset_name("New preset");
-			if (!name)
-			{
-				return;
-			}
-			let created = null;
-			commit_manager_state(node, (next_state) =>
-			{
-				created = create_preset(next_state, name);
-			});
-			if (created)
-			{
-				remember_manager(node);
-				notify(
-					`Created "${created.name}". Right-click a node and choose Workflow Presets to add inputs.`,
-					"success",
-				);
-			}
+			open_new_preset_dialog(node);
 		}, "vwp-button"),
 		details_button,
 		apply_button,
@@ -1866,6 +2318,25 @@ function register_manager_node()
 	VirtualWorkflowPresetsNode.description = NODE_DESCRIPTION;
 }
 
+function get_selected_context_nodes(node)
+{
+	const selected_items = app.canvas?.selectedItems;
+	if (!selected_items || typeof selected_items[Symbol.iterator] !== "function")
+	{
+		return [node];
+	}
+	const selected_nodes = [];
+	for (const item of selected_items)
+	{
+		if (!(item instanceof globalThis.LGraphNode) || item.type === NODE_TYPE || selected_nodes.includes(item))
+		{
+			continue;
+		}
+		selected_nodes.push(item);
+	}
+	return selected_nodes.includes(node) ? selected_nodes : [node];
+}
+
 function add_context_menu_options(node, options, initial_entry = null)
 {
 	if (!Array.isArray(options) || node?.type === NODE_TYPE)
@@ -1886,9 +2357,10 @@ function add_context_menu_options(node, options, initial_entry = null)
 		});
 	}
 
+	const editor_nodes = initial_entry ? [node] : get_selected_context_nodes(node);
 	options.push({
 		content: "▤ Workflow Presets",
-		callback: () => open_preset_editor({ node, initial_entry }),
+		callback: () => open_preset_editor({ node, nodes: editor_nodes, initial_entry }),
 	});
 }
 

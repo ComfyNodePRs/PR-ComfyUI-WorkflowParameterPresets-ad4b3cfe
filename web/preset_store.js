@@ -1,5 +1,5 @@
 export const PRESET_STATE_KEY = "workflowPresets";
-export const PRESET_STATE_VERSION = 2;
+export const PRESET_STATE_VERSION = 3;
 
 function create_id(prefix)
 {
@@ -91,6 +91,25 @@ function normalize_target(raw_target)
 	};
 }
 
+function normalize_batch_rule(raw_rule)
+{
+	if (!raw_rule || typeof raw_rule !== "object")
+	{
+		return null;
+	}
+	const pattern = string_label(raw_rule.pattern).trim();
+	if (!pattern)
+	{
+		return null;
+	}
+	return {
+		id: typeof raw_rule.id === "string" && raw_rule.id ? raw_rule.id : create_id("rule"),
+		input_pattern: string_label(raw_rule.input_pattern).trim(),
+		mode: raw_rule.mode === "regex" ? "regex" : "wildcard",
+		pattern,
+	};
+}
+
 export function create_preset_state()
 {
 	return {
@@ -137,8 +156,20 @@ export function normalize_preset_state(raw_state)
 			target_ids.add(target.id);
 			targets.push(target);
 		}
+		const rule_ids = new Set();
+		const rules = [];
+		for (const raw_rule of Array.isArray(raw_preset.rules) ? raw_preset.rules : [])
+		{
+			const rule = normalize_batch_rule(raw_rule);
+			if (!rule || rule_ids.has(rule.id))
+			{
+				continue;
+			}
+			rule_ids.add(rule.id);
+			rules.push(rule);
+		}
 
-		state.presets.push({ id, name, targets });
+		state.presets.push({ id, name, targets, rules });
 	}
 
 	if (preset_ids.has(raw_state.selected_preset_id))
@@ -191,6 +222,7 @@ export function create_preset(state, requested_name)
 		id: create_id("preset"),
 		name: get_unique_preset_name(state, requested_name),
 		targets: [],
+		rules: [],
 	};
 	state.presets.push(preset);
 	state.selected_preset_id = preset.id;
@@ -212,6 +244,12 @@ export function duplicate_preset(state, preset_id)
 		{
 			const cloned = clone_value(target);
 			cloned.id = create_id("target");
+			return cloned;
+		}),
+		rules: (source.rules ?? []).map((rule) =>
+		{
+			const cloned = clone_value(rule);
+			cloned.id = create_id("rule");
 			return cloned;
 		}),
 	};
@@ -787,6 +825,237 @@ export function save_targets_to_preset(state, preset_id, node, selected_widget_e
 		added += 1;
 	}
 	return { added, recaptured };
+}
+
+export function add_graph_to_preset(state, preset_id, root_graph, excluded_node_types = [])
+{
+	const preset = state.presets.find((candidate) => candidate.id === preset_id);
+	if (!preset)
+	{
+		return { added: 0, recaptured: 0 };
+	}
+
+	const excluded = new Set(excluded_node_types);
+	let added = 0;
+	let recaptured = 0;
+	for (const { graph } of collect_graphs(root_graph).values())
+	{
+		for (const node of get_graph_nodes(graph))
+		{
+			if (!node || excluded.has(node.type))
+			{
+				continue;
+			}
+			const controls = get_targetable_controls(node);
+			if (controls.length === 0)
+			{
+				continue;
+			}
+			const saved = save_targets_to_preset(state, preset_id, node, controls, root_graph);
+			added += saved.added;
+			recaptured += saved.recaptured;
+		}
+	}
+	return { added, recaptured };
+}
+
+function compile_rule_pattern(pattern, mode, subject)
+{
+	const normalized = string_label(pattern).trim();
+	if (!normalized)
+	{
+		return { ok: false, error: `Enter a ${subject} pattern.` };
+	}
+	try
+	{
+		if (mode === "regex")
+		{
+			return { ok: true, regex: new RegExp(normalized, "i") };
+		}
+		const wildcard = normalized
+			.replace(/[.+^${}()|[\]\\]/g, "\\$&")
+			.replace(/\*/g, ".*")
+			.replace(/\?/g, ".");
+		return { ok: true, regex: new RegExp(`^${wildcard}$`, "i") };
+	}
+	catch
+	{
+		return {
+			ok: false,
+			error: mode === "regex"
+				? `Invalid ${subject} regular expression.`
+				: `Invalid ${subject} pattern.`,
+		};
+	}
+}
+
+function compile_batch_rule(rule)
+{
+	const node_pattern = compile_rule_pattern(rule?.pattern, rule?.mode, "node title");
+	if (!node_pattern.ok)
+	{
+		return node_pattern;
+	}
+	const input_pattern = string_label(rule?.input_pattern).trim();
+	if (!input_pattern)
+	{
+		return { ok: true, node_regex: node_pattern.regex, input_regex: null };
+	}
+	const compiled_input = compile_rule_pattern(input_pattern, rule?.mode, "input name");
+	if (!compiled_input.ok)
+	{
+		return compiled_input;
+	}
+	return {
+		ok: true,
+		node_regex: node_pattern.regex,
+		input_regex: compiled_input.regex,
+	};
+}
+
+export function preview_batch_rule(root_graph, rule, excluded_node_types = [])
+{
+	const compiled = compile_batch_rule(rule);
+	if (!compiled.ok)
+	{
+		return {
+			ok: false,
+			error: compiled.error,
+			matches: [],
+			nodes: [],
+			controls: 0,
+		};
+	}
+
+	const excluded = new Set(excluded_node_types);
+	const matches = [];
+	const nodes = [];
+	let controls = 0;
+	for (const { graph } of collect_graphs(root_graph).values())
+	{
+		for (const node of get_graph_nodes(graph))
+		{
+			if (!node || excluded.has(node.type))
+			{
+				continue;
+			}
+			const title = string_label(node.title).trim() || string_label(node.type).trim();
+			if (!title || !compiled.node_regex.test(title))
+			{
+				continue;
+			}
+			const node_controls = get_targetable_controls(node).filter((entry) =>
+				!compiled.input_regex || compiled.input_regex.test(entry.name));
+			if (node_controls.length === 0)
+			{
+				continue;
+			}
+			nodes.push(node);
+			matches.push({ node, entries: node_controls });
+			controls += node_controls.length;
+		}
+	}
+	return {
+		ok: true,
+		error: "",
+		matches,
+		nodes,
+		controls,
+	};
+}
+
+export function add_batch_rule(state, preset_id, pattern, mode = "wildcard", input_pattern = "")
+{
+	const preset = state.presets.find((candidate) => candidate.id === preset_id);
+	const rule = normalize_batch_rule({
+		id: create_id("rule"),
+		input_pattern,
+		mode,
+		pattern,
+	});
+	if (!preset || !rule)
+	{
+		return null;
+	}
+	preset.rules ??= [];
+	const existing = preset.rules.find((candidate) =>
+		candidate.mode === rule.mode
+		&& candidate.pattern.toLocaleLowerCase() === rule.pattern.toLocaleLowerCase()
+		&& candidate.input_pattern.toLocaleLowerCase() === rule.input_pattern.toLocaleLowerCase());
+	if (existing)
+	{
+		return existing;
+	}
+	preset.rules.push(rule);
+	return rule;
+}
+
+export function remove_batch_rule(state, preset_id, rule_id)
+{
+	const preset = state.presets.find((candidate) => candidate.id === preset_id);
+	if (!preset || !Array.isArray(preset.rules))
+	{
+		return false;
+	}
+	const index = preset.rules.findIndex((rule) => rule.id === rule_id);
+	if (index < 0)
+	{
+		return false;
+	}
+	preset.rules.splice(index, 1);
+	return true;
+}
+
+export function add_batch_rule_matches_to_preset(
+	state,
+	preset_id,
+	rule_id,
+	root_graph,
+	excluded_node_types = [],
+)
+{
+	const preset = state.presets.find((candidate) => candidate.id === preset_id);
+	const rule = preset?.rules?.find((candidate) => candidate.id === rule_id);
+	if (!preset || !rule)
+	{
+		return {
+			ok: false,
+			error: "Rule not found.",
+			added: 0,
+			recaptured: 0,
+			nodes: 0,
+			controls: 0,
+		};
+	}
+	const preview = preview_batch_rule(root_graph, rule, excluded_node_types);
+	if (!preview.ok)
+	{
+		return {
+			ok: false,
+			error: preview.error,
+			added: 0,
+			recaptured: 0,
+			nodes: 0,
+			controls: 0,
+		};
+	}
+
+	let added = 0;
+	let recaptured = 0;
+	for (const { node, entries } of preview.matches)
+	{
+		const saved = save_targets_to_preset(state, preset_id, node, entries, root_graph);
+		added += saved.added;
+		recaptured += saved.recaptured;
+	}
+	return {
+		ok: true,
+		error: "",
+		added,
+		recaptured,
+		nodes: preview.nodes.length,
+		controls: preview.controls,
+	};
 }
 
 export function remove_targets_from_node(state, preset_id, node, widget_entries, root_graph)
