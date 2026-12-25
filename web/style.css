@@ -945,7 +945,7 @@
 .vwp-target-row.is-missing .vwp-target-name,
 .vwp-missing-label
 {
-	color: var(--p-orange-500, currentColor);
+	color: var(--destructive, var(--p-red-500, #d64545));
 }
 
 .vwp-missing-label

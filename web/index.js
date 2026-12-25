@@ -17,9 +17,9 @@ import {
 	get_targetable_controls,
 	get_targetable_widgets,
 	normalize_preset_state,
-	rebind_target,
 	remove_targets_from_node,
 	rename_preset,
+	repair_target,
 	resolve_preset,
 	save_targets_to_preset,
 	same_target_control,
@@ -811,7 +811,7 @@ function show_repair_banner()
 	const text = create_element(
 		"span",
 		"vwp-repair-text",
-		`Rebind "${preset.name} / ${target.node_label || target.widget_name}": right-click a node, then choose Workflow Presets › Repair.`,
+		`Rebind "${preset.name} / ${target.node_label || target.widget_name}": right-click a node, then choose Repair from the top-level context menu.`,
 	);
 	const cancel = create_button("Cancel", () =>
 	{
@@ -891,12 +891,7 @@ function open_repair_picker(node, initial_entry = null)
 			const root_graph = get_root_graph(node.graph);
 			commit_manager_state(manager, (state) =>
 			{
-				const current_preset = state.presets.find((candidate) => candidate.id === preset.id);
-				const current_target = current_preset?.targets.find((candidate) => candidate.id === target.id);
-				if (current_target)
-				{
-					rebind_target(current_target, node, selected.entry, root_graph);
-				}
+				repair_target(state, preset.id, target.id, node, selected.entry, root_graph);
 			});
 			view.close();
 			clear_repair_request();
@@ -947,23 +942,41 @@ function create_widgets_icon()
 	]);
 }
 
+function create_picker_icon()
+{
+	return create_svg_icon([
+		"M22 12h-4",
+		"M6 12H2",
+		"M12 6V2",
+		"M12 22v-4",
+		"M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z",
+	]);
+}
+
 function get_target_group_key(target)
 {
 	return `${target.graph_id ?? "root"}:${String(target.node_id)}`;
 }
 
-function get_target_group_label(target)
+function get_target_group_label(entry)
 {
-	return target.node_label || `Node ${target.node_id}`;
+	return entry.node?.title
+		|| entry.target.node_label
+		|| `Node ${entry.target.node_id}`;
 }
 
-function get_target_child_label(target)
+function get_target_child_label(entry)
 {
+	const target = entry.target;
 	if (target.kind === "node_mode")
 	{
 		return "Node mode";
 	}
-	return target.widget_label || target.widget_name || "Value";
+	return entry.widget?.label
+		|| entry.widget?.name
+		|| target.widget_label
+		|| target.widget_name
+		|| "Value";
 }
 
 function set_editor_error(error_element, message)
@@ -1310,7 +1323,7 @@ function open_preset_edit_dialog(manager, preset_id)
 			{
 				group = {
 					key,
-					label: get_target_group_label(entry.target),
+					label: get_target_group_label(entry),
 					entries: [],
 				};
 				groups.set(key, group);
@@ -1372,8 +1385,8 @@ function open_preset_edit_dialog(manager, preset_id)
 			section.appendChild(header);
 
 			const group_entries = group.entries.slice().sort((left, right) =>
-				get_target_child_label(left.target).localeCompare(
-					get_target_child_label(right.target),
+				get_target_child_label(left).localeCompare(
+					get_target_child_label(right),
 					undefined,
 					{ sensitivity: "base" },
 				));
@@ -1386,7 +1399,7 @@ function open_preset_edit_dialog(manager, preset_id)
 				text.appendChild(create_element(
 					"strong",
 					"vwp-target-name",
-					get_target_child_label(target),
+					get_target_child_label(entry),
 				));
 
 				const actions = create_element("div", "vwp-target-actions");
@@ -1398,11 +1411,15 @@ function open_preset_edit_dialog(manager, preset_id)
 						"vwp-missing-label",
 						missing_status_text(entry.status),
 					));
-					actions.appendChild(create_button("Rebind…", () =>
+					const repair_button = create_button("", () =>
 					{
 						view.close();
 						start_repair(manager, preset_id, target.id);
-					}, "vwp-button"));
+					}, "vwp-icon-button");
+					repair_button.title = `Repair ${get_target_child_label(entry)}`;
+					repair_button.setAttribute("aria-label", repair_button.title);
+					repair_button.appendChild(create_picker_icon());
+					actions.appendChild(repair_button);
 				}
 				const remove_button = create_button("", () =>
 				{
@@ -1412,8 +1429,8 @@ function open_preset_edit_dialog(manager, preset_id)
 					});
 					render_targets();
 				}, "vwp-icon-button");
-				remove_button.title = `Remove ${get_target_child_label(target)}`;
-				remove_button.setAttribute("aria-label", `Remove ${get_target_child_label(target)}`);
+				remove_button.title = `Remove ${get_target_child_label(entry)}`;
+				remove_button.setAttribute("aria-label", remove_button.title);
 				remove_button.appendChild(create_trash_icon());
 				actions.appendChild(remove_button);
 				main.append(text, actions);

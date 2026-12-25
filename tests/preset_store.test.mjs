@@ -10,9 +10,9 @@ import {
 	get_targetable_controls,
 	get_targetable_widgets,
 	normalize_preset_state,
-	rebind_target,
 	remove_targets_from_node,
 	add_targets_to_preset,
+	repair_target,
 	resolve_preset,
 	save_targets_to_preset,
 	set_target_value,
@@ -142,7 +142,7 @@ test("reports missing references instead of applying them elsewhere", () =>
 	assert.equal(resolution.missing[0].status, "missing_node");
 });
 
-test("manual rebinding retains the stored value and removes the missing reference", () =>
+test("repairing a missing target retains the stored value", () =>
 {
 	const { root, root_node } = create_fixture();
 	const state = create_preset_state();
@@ -158,12 +158,47 @@ test("manual rebinding retains the stored value and removes the missing referenc
 		type: "SamplerNode",
 		widgets: [{ name: "steps", label: "Steps", type: "number", value: 4 }],
 	});
-	rebind_target(target, replacement, get_targetable_widgets(replacement)[0], root);
+	repair_target(state, preset.id, target.id, replacement, get_targetable_widgets(replacement)[0], root);
 
 	const resolution = resolve_preset(root, preset);
 	assert.equal(resolution.missing.length, 0);
 	assert.equal(resolution.resolved[0].widget, replacement.widgets[0]);
 	assert.equal(target.value, 31);
+});
+
+test("repairing onto an existing target keeps the repaired value without duplicating it", () =>
+{
+	const { root } = create_fixture();
+	const node = add_node(root, {
+		id: 65,
+		title: "Int",
+		type: "Int",
+		widgets: [{ name: "value", type: "number", value: 8 }],
+	});
+	const state = create_preset_state();
+	const preset = create_preset(state, "Portrait");
+	const widget = get_targetable_widgets(node)[0];
+	add_targets_to_preset(state, preset.id, node, [widget], root);
+	preset.targets[0].value = 5;
+	preset.targets.push({
+		id: "missing-target",
+		kind: "widget",
+		graph_id: null,
+		node_id: 999,
+		node_label: "Deleted",
+		widget_name: "value",
+		widget_label: "value",
+		widget_type: "number",
+		widget_index: 0,
+		widget_use_index: false,
+		value: 12,
+	});
+
+	assert.equal(repair_target(state, preset.id, "missing-target", node, widget, root), true);
+	assert.equal(preset.targets.length, 1);
+	assert.equal(preset.targets[0].id, "missing-target");
+	assert.equal(preset.targets[0].value, 12);
+	assert.equal(resolve_preset(root, preset).resolved.length, 1);
 });
 
 test("duplicate preset targets receive distinct ids and names stay unique", () =>

@@ -691,7 +691,7 @@ export function apply_preset(root_graph, preset, set_widget, set_node_mode)
 	};
 }
 
-export function rebind_target(target, node, widget_entry, root_graph)
+function rebind_target(target, node, widget_entry, root_graph)
 {
 	if (widget_entry.kind === "node_mode")
 	{
@@ -716,6 +716,22 @@ export function rebind_target(target, node, widget_entry, root_graph)
 	target.widget_index = widget_entry.index;
 	target.widget_use_index = widget_entry.duplicate_name;
 	return target;
+}
+
+export function repair_target(state, preset_id, target_id, node, widget_entry, root_graph)
+{
+	const preset = state.presets.find((candidate) => candidate.id === preset_id);
+	const target = preset?.targets.find((candidate) => candidate.id === target_id);
+	if (!target)
+	{
+		return false;
+	}
+
+	preset.targets = preset.targets.filter((candidate) =>
+		candidate.id === target.id
+		|| !same_target_control(candidate, node, widget_entry, root_graph));
+	rebind_target(target, node, widget_entry, root_graph);
+	return true;
 }
 
 export function add_targets_to_preset(state, preset_id, node, selected_widget_entries, root_graph)
