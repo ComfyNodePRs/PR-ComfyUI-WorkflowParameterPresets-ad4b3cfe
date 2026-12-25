@@ -10,3 +10,5 @@ test-results/
 playwright-report/
 repo-publisher/
 publish_repo.py
+github_publish.json
+github_push.bat
